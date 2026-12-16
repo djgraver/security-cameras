@@ -18,7 +18,7 @@ SENSITIVITY = {
 }
 
 DEFAULTS = {
-    "dvr": {"host": "", "port": 554, "user": "admin", "password": "", "pattern": "/ch{c2}/{s}"},
+    "dvr": {"host": "192.168.1.23", "port": 554, "user": "admin", "password": "", "pattern": "/ch{c2}/{s}"},
     "cameras": [],
     "detect": {"model": "yolo11n.pt", "analyze_fps": 2.0, "imgsz": 640},
     "events": {"hits": 2, "window": 4, "end_after_s": 8.0, "stationary_ignore_s": 120.0,
