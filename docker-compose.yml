@@ -1,0 +1,10 @@
+services:
+  camwatch:
+    build: .
+    restart: unless-stopped
+    environment:
+      - TZ=Australia/Hobart
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data      # settings, events and 24/7 recordings. Point this at a big disk.
