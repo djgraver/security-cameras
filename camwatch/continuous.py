@@ -93,7 +93,20 @@ def recorded_days(root: Path, cam_id: str) -> list[str]:
     return sorted((p.name for p in d.iterdir() if p.is_dir() and any(p.iterdir())), reverse=True) if d.is_dir() else []
 
 
+_usage_cache: dict = {}
+
+
 def disk_usage(root: Path) -> dict:
+    """Cached for a minute: walking weeks of recordings on every status poll is expensive."""
+    hit = _usage_cache.get(root)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    out = _disk_usage(root)
+    _usage_cache[root] = (time.time(), out)
+    return out
+
+
+def _disk_usage(root: Path) -> dict:
     rec = root / "rec"
     used = sum(f.stat().st_size for f in rec.rglob("*.mp4")) if rec.exists() else 0
     total, _, free = shutil.disk_usage(root)

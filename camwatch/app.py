@@ -35,7 +35,8 @@ class Manager:
 
     def __init__(self, settings: Settings, data: Path, hub: Hub):
         self.settings, self.data, self.hub = settings, data, hub
-        self.det = ObjectDetector(settings.get("detect", "model"), settings.get("detect", "imgsz"))
+        d = settings.get("detect")
+        self.det = ObjectDetector(d["model"], d["imgsz"], d.get("threads", 1))
         self.store = Store(data)
         self.workers: dict[str, CameraWorker] = {}
         self.recorders: dict[str, ContinuousRecorder] = {}
@@ -48,7 +49,8 @@ class Manager:
             rec_cfg = self.settings.get("recording")
             for cid, w in list(self.workers.items()):
                 c = cams.get(cid)
-                if not c or c["url"] != w.url:
+                use_sub = self.settings.get("detect", "stream") == "sub" and c and c.get("sub_url")
+                if not c or c["url"] != w.url or (c["sub_url"] if use_sub else c["url"]) != w.detect_url:
                     w.stop()
                     del self.workers[cid]
             for cid, c in cams.items():
@@ -239,6 +241,8 @@ def build(data: Path) -> FastAPI:
         return login_response({"ok": True})
 
     # ---------- status / settings ----------
+    cpu_prev, cpu_last = [None], [None]
+
     @app.get("/api/status")
     def status():
         cams = []
@@ -253,7 +257,14 @@ def build(data: Path) -> FastAPI:
                 "seeing": [{"label": d.label, "conf": round(d.conf, 2)} for d in (w.last_dets if w else []) if d.in_zone],
             })
         midnight = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
-        return {"cameras": cams, "armed": settings.get("alerts", "armed"), "disk": disk_usage(data),
+        now, t = time.time(), os.times()
+        used = t.user + t.system
+        prev = cpu_prev[0]
+        cpu_prev[0] = (now, used)
+        cpu = round((used - prev[1]) / (now - prev[0]) * 100) if prev and now - prev[0] > 0.5 else None
+        if cpu is not None:
+            cpu_last[0] = cpu
+        return {"cameras": cams, "armed": settings.get("alerts", "armed"), "disk": disk_usage(data), "cpu": cpu_last[0],
                 "today": mgr.store.counts(midnight), "time": time.time()}
 
     @app.get("/api/settings")
@@ -450,24 +461,36 @@ def build(data: Path) -> FastAPI:
             raise HTTPException(404, "camera not running")
         return w
 
-    def frame_jpeg(w: CameraWorker, annotated: bool, width: int | None, q: int = 75) -> bytes | None:
-        _, frame = w.reader.get()
-        img = w.last_annotated if annotated and w.last_annotated is not None else frame
+    jpeg_cache: dict = {}
+
+    def frame_jpeg(w: CameraWorker, annotated: bool, width: int | None, q: int = 75, hd: bool = False) -> bytes | None:
+        if annotated and w.last_annotated is not None:
+            img = w.last_annotated
+        else:
+            _, img = w.main_frame() if hd else w.reader.get()
         if img is None:
             return None
+        # Every open browser tab shares one JPEG per frame instead of encoding its own copy.
+        key = (w.cam_id, annotated, width, q, hd)
+        hit = jpeg_cache.get(key)
+        if hit and hit[0] is img:
+            return hit[1]
+        src = img
         if width and img.shape[1] > width:
             img = cv2.resize(img, (width, int(img.shape[0] * width / img.shape[1])), interpolation=cv2.INTER_AREA)
-        return cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
+        j = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
+        jpeg_cache[key] = (src, j)
+        return j
 
     @app.get("/cam/{cam_id}/snapshot.jpg")
-    def snapshot(cam_id: str, annotated: int = 0, w: int | None = None):
-        j = frame_jpeg(worker(cam_id), bool(annotated), w, 88)
+    def snapshot(cam_id: str, annotated: int = 0, w: int | None = None, hd: int = 0):
+        j = frame_jpeg(worker(cam_id), bool(annotated), w, 88, bool(hd))
         if j is None:
             raise HTTPException(503, "no picture yet")
         return Response(j, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.get("/cam/{cam_id}/live.mjpg")
-    def live(cam_id: str, annotated: int = 0, w: int | None = None, fps: float | None = None):
+    def live(cam_id: str, annotated: int = 0, w: int | None = None, fps: float | None = None, hd: int = 0):
         wk = worker(cam_id)
         fps = min(fps or settings.get("live", "grid_fps"), 15)
 
@@ -475,7 +498,7 @@ def build(data: Path) -> FastAPI:
             last = None
             while not wk._stop.is_set():
                 t0 = time.time()
-                j = frame_jpeg(wk, bool(annotated), w)
+                j = frame_jpeg(wk, bool(annotated), w, 75, bool(hd))
                 if j is not None and j is not last:
                     yield b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(j)).encode() + b"\r\n\r\n" + j + b"\r\n"
                     last = j

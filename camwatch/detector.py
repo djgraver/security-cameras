@@ -37,10 +37,11 @@ def in_zone(det: Detection, poly: np.ndarray | None) -> bool:
 class ObjectDetector:
     """YOLO wrapper. One instance can be shared by all cameras (calls are serialized)."""
 
-    def __init__(self, model: str = "yolo11n.pt", imgsz: int = 640):
+    def __init__(self, model: str = "yolo11n.pt", imgsz: int = 640, threads: int = 2):
         from ultralytics import YOLO  # imported lazily so tools can run motion-only
 
         self.model = YOLO(model)
+        self.threads = max(1, int(threads))
         self.names = self.model.names
         self.imgsz = imgsz
         import threading
@@ -57,6 +58,12 @@ class ObjectDetector:
     ) -> list[Detection]:
         h, w = frame.shape[:2]
         with self._lock:
+            import torch
+
+            # Ultralytics sets torch to (cores - 1) threads, up to 8, when it picks the device.
+            # For one small image at a time that mostly burns CPU, so keep it low.
+            if torch.get_num_threads() != self.threads:
+                torch.set_num_threads(self.threads)
             res = self.model.predict(frame, imgsz=self.imgsz, conf=min(min_conf, 0.15), verbose=False)[0]
         poly = zone_to_pixels(zone or [], w, h)
         out: list[Detection] = []

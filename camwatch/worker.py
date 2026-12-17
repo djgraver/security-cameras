@@ -27,7 +27,16 @@ class CameraWorker(threading.Thread):
         cam = settings.camera(cam_id)
         e = settings.get("events")
         self.url = cam["url"]
-        self.reader = CameraReader(cam_id, cam["url"], buffer_s=e["pre_roll_s"])
+        # Detection, the live grid and event clips use the DVR's small sub stream when there is one:
+        # decoding four 1080p streams costs far more CPU than the detector needs.
+        use_sub = settings.get("detect", "stream") == "sub" and cam.get("sub_url")
+        self.detect_url = cam["sub_url"] if use_sub else cam["url"]
+        self.reader = CameraReader(cam_id, self.detect_url, buffer_s=e["pre_roll_s"], aspect=cam.get("aspect") or 0)
+        self.main_reader: CameraReader | None = None
+        self.main_used = 0.0
+        self._main_lock = threading.Lock()
+        if use_sub and not cam.get("aspect"):
+            threading.Thread(target=self._learn_aspect, daemon=True).start()
         self.reader.add_listener(self._on_frame)
         self.tracker = EventTracker(cam_id, e["hits"], e["window"], e["end_after_s"], e["stationary_ignore_s"])
         self.writer: ClipWriter | None = None
@@ -50,11 +59,49 @@ class CameraWorker(threading.Thread):
     def stop(self):
         self._stop.set()
         self.reader.stop()
+        if self.main_reader:
+            self.main_reader.stop()
+
+    def _learn_aspect(self):
+        """Read one frame of the main stream to learn the camera's true shape."""
+        import os
+
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
+        cap = cv2.VideoCapture(self.url, cv2.CAP_FFMPEG)
+        ok, frame = cap.read() if cap.isOpened() else (False, None)
+        cap.release()
+        if ok:
+            h, w = frame.shape[:2]
+            self.reader.aspect = w / h
+            cam = self.settings.camera(self.cam_id)
+            if cam:
+                cam["aspect"] = round(w / h, 4)
+                self.settings.put_camera(cam)
+
+    def main_frame(self):
+        """Full-quality frame for the full-screen live view. The main stream is only decoded
+        while someone is watching it, and closed 20 s after they stop."""
+        if self.detect_url == self.url:
+            return self.reader.get()
+        with self._main_lock:
+            self.main_used = time.time()
+            if self.main_reader is None:
+                self.main_reader = CameraReader(self.cam_id + "-hd", self.url, buffer_s=0.5, buffer_fps=1)
+                self.main_reader.start()
+        t, f = self.main_reader.get()
+        return (t, f) if f is not None else self.reader.get()
+
+    def _close_idle_main(self):
+        with self._main_lock:
+            if self.main_reader and time.time() - self.main_used > 20:
+                self.main_reader.stop()
+                self.main_reader = None
 
     def run(self):
         self.reader.start()
         while not self._stop.is_set():
             t0 = time.time()
+            self._close_idle_main()
             cam = self.cam
             d = self.settings.get("detect")
             period = 1.0 / max(0.2, float(d["analyze_fps"]))

@@ -316,9 +316,9 @@ function openSingle(id) {
     const c = cams[idx];
     ov.innerHTML = `<div class="bar"><button class="btn icon ghost" id="sx">${icon('x')}</button><div class="t">${esc(c.name)}</div>
         <button class="btn sm ghost ${state.showBoxes ? 'on' : ''}" id="sb" title="Show what the detector sees">${icon('box')}<span>Detections</span></button></div>
-      <div class="stage"><img src="/cam/${c.id}/live.mjpg?fps=${state.settings.live.full_fps}&annotated=${state.showBoxes ? 1 : 0}" alt=""></div>
+      <div class="stage"><img src="/cam/${c.id}/live.mjpg?fps=${state.settings.live.full_fps}&annotated=${state.showBoxes ? 1 : 0}&hd=${state.showBoxes ? 0 : 1}" alt=""></div>
       ${cams.length > 1 ? `<div class="navarrow l ghost" id="sl">${icon('left')}</div><div class="navarrow r ghost" id="sr">${icon('right')}</div>` : ''}
-      <div class="foot"><a class="btn ghost" href="/cam/${c.id}/snapshot.jpg" download="${esc(c.name)}.jpg">${icon('camera')}Snapshot</a>
+      <div class="foot"><a class="btn ghost" href="/cam/${c.id}/snapshot.jpg?hd=1" download="${esc(c.name)}.jpg">${icon('camera')}Snapshot</a>
         <button class="btn ghost" id="spb">${icon('playback')}Playback</button>
         <button class="btn ghost" id="sev">${icon('events')}Events</button></div>`;
     $('#sx', ov).onclick = close;
@@ -657,7 +657,9 @@ function renderSettings(el) {
         ${segHtml('s-fps', [[1, '1'], [2, '2'], [4, '4']], s.detect.analyze_fps)}</div>
       <div class="item"><div class="txt"><b>Detector</b><span>Accurate spots small or distant people better and uses about 2.5× the CPU. Takes effect after a restart.</span></div>
         ${segHtml('s-model', [['yolo11n.pt', 'Fast'], ['yolo11s.pt', 'Accurate']], s.detect.model)}</div>
-      <div class="item"><div class="txt"><b>Status</b><span>${st.cameras.map(c => `${esc(c.name)}: ${c.connected ? `${c.fps} fps, ${c.detect_ms} ms per check` : 'offline'}${c.rec_error ? ' · recording error' : ''}`).join('<br>')}</span></div></div>
+      <div class="item"><div class="txt"><b>Video used for detection</b><span>Efficient uses the DVR's smaller second stream for detection, the live grid and event clips. Full screen live view and 24/7 recording are always full quality. Full uses several times more CPU.</span></div>
+        ${segHtml('s-stream', [['sub', 'Efficient'], ['main', 'Full']], s.detect.stream)}</div>
+      <div class="item"><div class="txt"><b>Status</b><span>camwatch is using ${st.cpu ?? '…'}% CPU (100% is one core).</span><span>${st.cameras.map(c => `${esc(c.name)}: ${c.connected ? `${c.fps} fps, ${c.detect_ms} ms per check` : 'offline'}${c.rec_error ? ' · recording error' : ''}`).join('<br>')}</span></div></div>
     </div>
 
     <h2>Account</h2><div class="sec">
@@ -682,6 +684,7 @@ function renderSettings(el) {
   $('#s-evkeep').onchange = e => saveSection('events_keep_days', {value: +e.target.value});
   $('#s-trans').onchange = e => saveSection('recording', {transcode: e.target.checked});
   segBind(el, 's-fps', v => saveSection('detect', {analyze_fps: +v}));
+  segBind(el, 's-stream', v => saveSection('detect', {stream: v}, 'Saved. Cameras are reconnecting.'));
   segBind(el, 's-model', v => saveSection('detect', {model: v}, 'Saved. Restart camwatch to switch detector.'));
   $('#pw-save').onclick = async () => {
     try { await api('/api/auth/change', {method: 'POST', body: {old: $('#pw-old').value, new: $('#pw-new').value}}); say('Password changed. Other devices need to log in again.'); $('#pw-old').value = $('#pw-new').value = ''; $('#pw-err').textContent = ''; }

@@ -20,7 +20,7 @@ SENSITIVITY = {
 DEFAULTS = {
     "dvr": {"host": "192.168.1.23", "port": 554, "user": "admin", "password": "", "pattern": "/ch{c2}/{s}"},
     "cameras": [],
-    "detect": {"model": "yolo11n.pt", "analyze_fps": 2.0, "imgsz": 640},
+    "detect": {"model": "yolo11n.pt", "analyze_fps": 2.0, "imgsz": 640, "threads": 1, "stream": "sub"},
     "events": {"hits": 2, "window": 4, "end_after_s": 8.0, "stationary_ignore_s": 120.0,
                "pre_roll_s": 4.0, "max_clip_s": 60.0},
     "recording": {"enabled": True, "keep_days": 14, "max_gb": 200, "segment_s": 300, "transcode": False},
@@ -33,7 +33,7 @@ DEFAULTS = {
 
 CAMERA_DEFAULTS = {
     "id": "", "name": "", "url": "", "sub_url": "", "enabled": True, "alerts": True, "record": True,
-    "classes": ["person", "car"], "sensitivity": "medium", "zone": [],
+    "classes": ["person", "car"], "sensitivity": "medium", "zone": [], "aspect": 0,
 }
 
 

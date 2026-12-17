@@ -19,10 +19,13 @@ class CameraReader(threading.Thread):
     Keeps the latest frame plus a short ring buffer used as clip pre-roll.
     """
 
-    def __init__(self, name: str, url: str, buffer_s: float = 5.0, buffer_fps: float = 8.0):
+    def __init__(self, name: str, url: str, buffer_s: float = 5.0, buffer_fps: float = 8.0, aspect: float = 0):
         super().__init__(daemon=True, name=f"cam-{name}")
         self.cam_name, self.url = name, url
         self.buffer_fps = buffer_fps
+        # Sub streams are often 704x480 for a 16:9 camera. If set, frames are resized to this
+        # width/height ratio so pictures and clips aren't squashed.
+        self.aspect = aspect
         self.buffer: deque[tuple[float, np.ndarray]] = deque(maxlen=int(buffer_s * buffer_fps) + 1)
         self.latest: np.ndarray | None = None
         self.latest_t = 0.0
@@ -64,6 +67,11 @@ class CameraReader(threading.Thread):
                     log.warning("%s: stream dropped", self.cam_name)
                     break
                 now = time.time()
+                if self.aspect:
+                    fh, fw = frame.shape[:2]
+                    want_h = int(round(fw / self.aspect / 2) * 2)
+                    if abs(want_h - fh) > fh * 0.03:
+                        frame = cv2.resize(frame, (fw, want_h), interpolation=cv2.INTER_LINEAR)
                 with self._lock:
                     self.latest, self.latest_t = frame, now
                 n += 1

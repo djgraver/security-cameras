@@ -23,25 +23,40 @@ Your DVR keeps recording as before. camwatch reads the same video over the netwo
 ## Install (Linux)
 
 You need a computer that stays on, on the same network as the DVR. Any recent Ubuntu, Debian, Mint,
-Fedora or Raspberry Pi OS works. With 4 cameras, plan on 1 to 2 CPU cores and about 10 to 20 GB of
+Fedora or Raspberry Pi OS works. With 4 cameras, plan on about one CPU core, and about 10 to 20 GB of
 disk per camera per week for 24/7 recording.
 
-**Option A: install script (simplest)**
-
 ```bash
-unzip camera-app.zip && cd camera-app
+sudo apt install git            # if you don't have git yet (Fedora: sudo dnf install git)
+git clone https://github.com/djgraver/security-cameras.git
+cd security-cameras
 ./install.sh                    # or: ./install.sh /path/to/big/disk/camwatch
 ```
 
-It installs ffmpeg and Python if needed and sets camwatch up as a background service that starts at boot.
+`install.sh` installs ffmpeg and Python if needed, then sets camwatch up as a background service
+that starts at boot. Settings, events and recordings go in `data/` (or the folder you gave it),
+which updates never touch.
 
-**Option B: Docker**
+Prefer Docker? Instead of `./install.sh`, run `docker compose up -d --build`.
 
-```bash
-docker compose up -d --build
-```
+## Updating, stopping and starting
 
-Then open `http://<that-computer's-IP>:8080` in a browser and:
+| To | Run (in the `security-cameras` folder) |
+|---|---|
+| **Update to the latest version** | `./update.sh` (pulls from GitHub and restarts) |
+| Stop camwatch | `systemctl --user stop camwatch` |
+| Start it again | `systemctl --user start camwatch` |
+| Restart it | `systemctl --user restart camwatch` |
+| See whether it's running | `systemctl --user status camwatch` |
+| Watch the log | `journalctl --user -u camwatch -f` |
+| Stop it starting at boot | `systemctl --user disable camwatch` |
+
+With Docker: update with `git pull && docker compose up -d --build`, stop with `docker compose stop`,
+start with `docker compose start`, and see the log with `docker compose logs -f`.
+
+## First run
+
+Open `http://<that-computer's-IP>:8080` in a browser and:
 
 1. **Choose a password.**
 2. **Connect your recorder**: enter the DVR's IP address and its password (the one you use on the DVR
@@ -91,7 +106,7 @@ caught, missed and false-alert counts.
 | Alerts for things that aren't there | Camera → Sensitivity *Low*, or tighten the zone |
 | Too many alerts for one visit | Alerts → *Wait between alerts* |
 | Playback shows an error | Recording → *Make recordings playable in any browser* |
-| Computer too busy | Detection → *Checks per second* 1 |
+| Computer too busy | Detection → *Checks per second* 1, and keep *Video used for detection* on *Efficient* |
 
 ## Files
 
@@ -99,6 +114,8 @@ caught, missed and false-alert counts.
 camwatch/            the app (Python backend + browser UI in camwatch/static)
 tools/detect_test.py test bench for recorded clips
 tools/probe_rtsp.py  command-line helper to find the DVR's stream address
+install.sh           first-time setup as a background service
+update.sh            pull the latest version and restart
 data/                settings, events and recordings (created on first run)
 ```
 
