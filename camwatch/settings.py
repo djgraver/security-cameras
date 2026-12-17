@@ -20,12 +20,12 @@ SENSITIVITY = {
 DEFAULTS = {
     "dvr": {"host": "192.168.1.23", "port": 554, "user": "admin", "password": "", "pattern": "/ch{c2}/{s}"},
     "cameras": [],
-    "detect": {"model": "yolo11n.pt", "analyze_fps": 2.0, "imgsz": 640, "threads": 1, "stream": "sub"},
+    "detect": {"model": "fast", "analyze_fps": 1.0, "threads": 1},
     "events": {"hits": 2, "window": 4, "end_after_s": 8.0, "stationary_ignore_s": 120.0,
-               "pre_roll_s": 4.0, "max_clip_s": 60.0},
+               "pre_roll_s": 5.0, "max_clip_s": 300.0},
     "recording": {"enabled": True, "keep_days": 14, "max_gb": 200, "segment_s": 300, "transcode": False},
     "alerts": {"armed": True, "quiet_s": 60, "ntfy_url": "", "sound": True},
-    "live": {"grid_fps": 4, "grid_width": 640, "full_fps": 10},
+    "live": {"grid_fps": 2, "grid_width": 640, "full_fps": 5},
     "events_keep_days": 30,
     "auth": {"password_hash": "", "salt": "", "secret": ""},
     "push": {"vapid_private": "", "vapid_public": "", "subscriptions": []},
@@ -33,7 +33,7 @@ DEFAULTS = {
 
 CAMERA_DEFAULTS = {
     "id": "", "name": "", "url": "", "sub_url": "", "enabled": True, "alerts": True, "record": True,
-    "classes": ["person", "car"], "sensitivity": "medium", "zone": [], "aspect": 0,
+    "classes": ["person", "car"], "sensitivity": "medium", "zone": [],
 }
 
 
@@ -53,8 +53,21 @@ class Settings:
         self.data["cameras"] = [_merge(CAMERA_DEFAULTS, c) for c in self.data["cameras"]]
         if not self.data["auth"]["secret"]:
             self.data["auth"]["secret"] = secrets.token_hex(32)
+        self._migrate()
         self._bootstrap_from_env()
         self.save()
+
+    def _migrate(self):
+        d = self.data["detect"]
+        if str(d.get("model", "")).endswith(".pt"):  # v1-v3 used PyTorch model files
+            d["model"] = "accurate" if "11s" in d["model"] else "fast"
+        for k in ("imgsz", "stream"):
+            d.pop(k, None)
+        if d.get("analyze_fps", 1) > 2:
+            d["analyze_fps"] = 2.0
+        self.data["live"] = {**self.data["live"], "grid_fps": min(self.data["live"]["grid_fps"], 2),
+                             "full_fps": min(self.data["live"]["full_fps"], 5)}
+        self.data["events"]["max_clip_s"] = max(self.data["events"]["max_clip_s"], 300.0)
 
     def _bootstrap_from_env(self):
         # Allows first-run setup without the UI, e.g. in docker-compose.

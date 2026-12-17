@@ -17,7 +17,9 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from . import auth, push
-from .continuous import ContinuousRecorder, disk_usage, enforce_retention, list_segments, recorded_days
+from .continuous import disk_usage, enforce_retention, list_segments, recorded_days
+from .detector import draw
+from .live import LiveFeeds
 from .detector import ObjectDetector
 from .hub import Hub
 from .notify import ntfy
@@ -31,44 +33,34 @@ COOKIE = "camwatch_session"
 
 
 class Manager:
-    """Starts/stops camera workers and recorders to match the settings."""
+    """Starts/stops one worker (and its camera pipeline) per camera to match the settings."""
 
     def __init__(self, settings: Settings, data: Path, hub: Hub):
         self.settings, self.data, self.hub = settings, data, hub
         d = settings.get("detect")
-        self.det = ObjectDetector(d["model"], d["imgsz"], d.get("threads", 1))
+        self.det = ObjectDetector(d.get("model", "fast"), d.get("threads", 1))
         self.store = Store(data)
         self.workers: dict[str, CameraWorker] = {}
-        self.recorders: dict[str, ContinuousRecorder] = {}
+        self.live = LiveFeeds()
         self.last_alert: dict[str, float] = {}
         self.lock = threading.Lock()
 
     def sync(self):
         with self.lock:
             cams = {c["id"]: c for c in self.settings.cameras()}
-            rec_cfg = self.settings.get("recording")
+            rec = self.settings.get("recording")
             for cid, w in list(self.workers.items()):
                 c = cams.get(cid)
-                use_sub = self.settings.get("detect", "stream") == "sub" and c and c.get("sub_url")
-                if not c or c["url"] != w.url or (c["sub_url"] if use_sub else c["url"]) != w.detect_url:
+                want_rec = bool(c and c["record"] and rec["enabled"])
+                if not c or not c["enabled"] or c["url"] != w.url or want_rec != w.record or w.transcode != bool(rec["transcode"]):
                     w.stop()
                     del self.workers[cid]
+                    self.live.stop_camera(cid)
             for cid, c in cams.items():
-                if cid not in self.workers and c["url"]:
+                if cid not in self.workers and c["url"] and c["enabled"]:
                     w = CameraWorker(cid, self.settings, self.det, self.store, self.on_event, self.data)
                     self.workers[cid] = w
                     w.start()
-            for cid, r in list(self.recorders.items()):
-                c = cams.get(cid)
-                want = c and c["record"] and c["enabled"] and rec_cfg["enabled"]
-                if not want or c["url"] != r.url or r.transcode != rec_cfg["transcode"]:
-                    r.stop()
-                    del self.recorders[cid]
-            for cid, c in cams.items():
-                if cid not in self.recorders and c["url"] and c["record"] and c["enabled"] and rec_cfg["enabled"]:
-                    r = ContinuousRecorder(cid, c["url"], self.data, rec_cfg["segment_s"], rec_cfg["transcode"])
-                    self.recorders[cid] = r
-                    r.start()
 
     def on_event(self, kind: str, cam_id: str, row: dict, jpeg: bytes | None):
         cam = self.settings.camera(cam_id) or {}
@@ -140,7 +132,7 @@ def build(data: Path) -> FastAPI:
     async def lifespan(_app):
         import anyio.to_thread
 
-        anyio.to_thread.current_default_thread_limiter().total_tokens = 200  # many MJPEG/SSE streams
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 60
         yield
 
     app = FastAPI(title="camwatch", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -247,13 +239,14 @@ def build(data: Path) -> FastAPI:
     def status():
         cams = []
         for c in settings.cameras():
-            w, r = mgr.workers.get(c["id"]), mgr.recorders.get(c["id"])
+            w = mgr.workers.get(c["id"])
             cams.append({
                 "id": c["id"], "name": c["name"], "enabled": c["enabled"], "alerts": c["alerts"],
-                "connected": bool(w and w.reader.connected), "fps": round(w.reader.fps, 1) if w else 0,
+                "connected": bool(w and w.pipe.connected), "fps": w.pipe.fps if w else 0,
                 "detect_ms": round(w.detect_ms) if w else 0, "event": w.event_id if w else None,
                 "event_labels": (w.tracker.current.labels if w and w.tracker.current else {}),
-                "recording": bool(r and r.running), "rec_error": r.last_error if r else "",
+                "recording": bool(w and w.record and w.pipe.connected), "rec_error": (w.pipe.last_error if w and not w.pipe.connected else ""),
+                "keyframes_only": bool(w and w.pipe.keyframes_only),
                 "seeing": [{"label": d.label, "conf": round(d.conf, 2)} for d in (w.last_dets if w else []) if d.in_zone],
             })
         midnight = time.mktime(time.strptime(time.strftime("%Y-%m-%d"), "%Y-%m-%d"))
@@ -265,6 +258,7 @@ def build(data: Path) -> FastAPI:
         if cpu is not None:
             cpu_last[0] = cpu
         return {"cameras": cams, "armed": settings.get("alerts", "armed"), "disk": disk_usage(data), "cpu": cpu_last[0],
+                "live_feeds": mgr.live.active(),
                 "today": mgr.store.counts(midnight), "time": time.time()}
 
     @app.get("/api/settings")
@@ -461,50 +455,49 @@ def build(data: Path) -> FastAPI:
             raise HTTPException(404, "camera not running")
         return w
 
-    jpeg_cache: dict = {}
-
-    def frame_jpeg(w: CameraWorker, annotated: bool, width: int | None, q: int = 75, hd: bool = False) -> bytes | None:
-        if annotated and w.last_annotated is not None:
-            img = w.last_annotated
-        else:
-            _, img = w.main_frame() if hd else w.reader.get()
-        if img is None:
-            return None
-        # Every open browser tab shares one JPEG per frame instead of encoding its own copy.
-        key = (w.cam_id, annotated, width, q, hd)
-        hit = jpeg_cache.get(key)
-        if hit and hit[0] is img:
-            return hit[1]
-        src = img
-        if width and img.shape[1] > width:
-            img = cv2.resize(img, (width, int(img.shape[0] * width / img.shape[1])), interpolation=cv2.INTER_AREA)
-        j = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q])[1].tobytes()
-        jpeg_cache[key] = (src, j)
-        return j
+    def latest_frame(w: CameraWorker):
+        _, ft, frame = w.pipe.frame_id, w.pipe.frame_t, w.pipe.frame
+        return frame
 
     @app.get("/cam/{cam_id}/snapshot.jpg")
-    def snapshot(cam_id: str, annotated: int = 0, w: int | None = None, hd: int = 0):
-        j = frame_jpeg(worker(cam_id), bool(annotated), w, 88, bool(hd))
+    def snapshot(cam_id: str, annotated: int = 0, w: int | None = None):
+        """Latest picture the detector saw (used by the zone editor and settings thumbnails)."""
+        wk = worker(cam_id)
+        frame = latest_frame(wk)
+        if frame is None:
+            raise HTTPException(503, "no picture yet")
+        if annotated:
+            frame = draw(frame, wk.last_dets, wk.cam.get("zone") or [])
+        if w and frame.shape[1] > w:
+            frame = cv2.resize(frame, (w, int(frame.shape[0] * w / frame.shape[1])), interpolation=cv2.INTER_AREA)
+        return Response(cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes(),
+                        media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+    @app.get("/cam/{cam_id}/live.jpg")
+    def live_jpg(cam_id: str, hd: int = 0):
+        """Newest live picture. The browser asks again as soon as each one has loaded; the camera's
+        live feed runs only while it keeps asking."""
+        w = worker(cam_id)
+        cam = w.cam
+        lv = settings.get("live")
+        if hd:
+            url, width, fps, q = cam["url"], 1920, lv["full_fps"], 5
+        else:
+            url, width, fps, q = (cam.get("sub_url") or cam["url"]), lv["grid_width"], lv["grid_fps"], 7
+        j = mgr.live.get((cam_id, "hd" if hd else "grid"), url, width, fps, q)
         if j is None:
             raise HTTPException(503, "no picture yet")
         return Response(j, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
-    @app.get("/cam/{cam_id}/live.mjpg")
-    def live(cam_id: str, annotated: int = 0, w: int | None = None, fps: float | None = None, hd: int = 0):
-        wk = worker(cam_id)
-        fps = min(fps or settings.get("live", "grid_fps"), 15)
-
-        def gen():
-            last = None
-            while not wk._stop.is_set():
-                t0 = time.time()
-                j = frame_jpeg(wk, bool(annotated), w, 75, bool(hd))
-                if j is not None and j is not last:
-                    yield b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(j)).encode() + b"\r\n\r\n" + j + b"\r\n"
-                    last = j
-                time.sleep(max(0.01, 1 / fps - (time.time() - t0)))
-
-        return StreamingResponse(gen(), media_type="multipart/x-mixed-replace; boundary=f", headers={"Cache-Control": "no-store"})
+    @app.get("/api/cameras/{cam_id}/detections")
+    def detections(cam_id: str):
+        w = worker(cam_id)
+        f = latest_frame(w)
+        if f is None:
+            return {"t": 0, "boxes": []}
+        h, wd = f.shape[:2]
+        return {"t": w.dets_t, "boxes": [{"label": d.label, "conf": round(d.conf, 2), "in_zone": d.in_zone,
+                                          "box": [d.box[0] / wd, d.box[1] / h, d.box[2] / wd, d.box[3] / h]} for d in w.last_dets]}
 
     # ---------- files ----------
     @app.get("/media/{path:path}")

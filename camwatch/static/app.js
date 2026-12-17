@@ -198,7 +198,7 @@ function startSSE() {
       }
       loadStatus();
       document.dispatchEvent(new CustomEvent('cw-event', {detail: msg}));
-    } else if (msg.type === 'event_end') {
+    } else if (msg.type === 'event_end' || msg.type === 'event_clip') {
       document.dispatchEvent(new CustomEvent('cw-event', {detail: msg}));
     } else if (msg.type === 'armed') {
       state.status.armed = msg.armed; updateChrome();
@@ -277,13 +277,46 @@ function dvrForm(el, done) {
   };
 }
 
+// ---------- live pictures ----------
+// Live view fetches one JPEG at a time and asks for the next as soon as it arrives. No connection
+// stays open, so feeds can't jam the browser's connection limit, and a dropped picture just retries.
+// It pauses while the page is hidden (phone locked, other tab), which also lets the server stop the feed.
+const feeds = new Set();
+function livePic(img, url, onState) {
+  let stop = false, obj = null, fails = 0, ctl = null, timer = null;
+  const tick = async () => {
+    if (stop) return;
+    if (document.hidden) { timer = setTimeout(tick, 1000); return; }
+    const t0 = Date.now();
+    try {
+      ctl = new AbortController();
+      const r = await fetch(url + (url.includes('?') ? '&' : '?') + 't=' + t0, {signal: ctl.signal, cache: 'no-store'});
+      if (r.status === 401) { stop = true; return; }
+      if (!r.ok) throw new Error(r.status);
+      const b = await r.blob();
+      if (stop) return;
+      const u = URL.createObjectURL(b);
+      img.src = u; if (obj) URL.revokeObjectURL(obj); obj = u;
+      if (fails) onState && onState(true);
+      fails = 0;
+    } catch (e) {
+      if (stop) return;
+      fails++; if (fails === 2) onState && onState(false);
+    }
+    timer = setTimeout(tick, fails ? Math.min(5000, 1000 * fails) : Math.max(50, 150 - (Date.now() - t0)));
+  };
+  const h = {stop() { stop = true; clearTimeout(timer); ctl && ctl.abort(); if (obj) URL.revokeObjectURL(obj); feeds.delete(h); }};
+  feeds.add(h); tick();
+  return h;
+}
+
 // ---------- live ----------
 function renderLive(el, r) {
   const cams = state.settings.cameras.filter(c => c.enabled);
   el.innerHTML = `<div class="live-head"><h1>Live</h1>
     <div class="seg" id="cols">${[1, 2, 3].map(n => `<button data-n="${n}" class="${state.cols === n ? 'on' : ''}" title="${n} per row">${n}</button>`).join('')}</div></div>
     <div class="grid" id="grid" style="--cols:${state.cols}">${cams.map(c => `
-      <div class="tile" data-id="${c.id}"><img class="v" alt="" src="/cam/${c.id}/live.mjpg?w=${state.cols === 1 ? 1280 : 640}">
+      <div class="tile" data-id="${c.id}"><img class="v" alt="">
         <div class="tags"></div><div class="ov"><span class="dot"></span><span class="nm">${esc(c.name)}</span><span class="info muted" style="font-size:12px"></span></div></div>`).join('')}</div>
     ${cams.length ? '' : `<div class="empty">${icon('camera')}<div>All cameras are turned off. Turn them on in Settings.</div></div>`}`;
   $$('#cols button').forEach(b => b.onclick = () => { localStorage.cols = state.cols = +b.dataset.n; renderLive(el, r); });
@@ -304,7 +337,12 @@ function renderLive(el, r) {
   };
   paint();
   document.addEventListener('cw-status', paint); onLeave(() => document.removeEventListener('cw-status', paint));
-  onLeave(() => $$('.tile img.v').forEach(i => i.src = ''));  // close MJPEG streams
+  let tileFeeds = [];
+  const startTiles = () => { tileFeeds = $$('.tile').map(t => livePic($('img.v', t), `/cam/${t.dataset.id}/live.jpg`)); };
+  const stopTiles = () => { tileFeeds.forEach(f => f.stop()); tileFeeds = []; };
+  startTiles();
+  state._tiles = {start: startTiles, stop: stopTiles};
+  onLeave(() => { stopTiles(); state._tiles = null; });
   if (r.arg) openSingle(r.arg);
 }
 
@@ -312,27 +350,42 @@ function openSingle(id) {
   const cams = state.settings.cameras.filter(c => c.enabled);
   let idx = Math.max(0, cams.findIndex(c => c.id === id));
   const ov = document.createElement('div'); ov.className = 'single'; document.body.appendChild(ov);
+  state._tiles && state._tiles.stop();  // grid feeds pause while full screen is open
+  let feed = null, boxTimer = null;
   const draw = () => {
     const c = cams[idx];
+    feed && feed.stop(); clearInterval(boxTimer);
     ov.innerHTML = `<div class="bar"><button class="btn icon ghost" id="sx">${icon('x')}</button><div class="t">${esc(c.name)}</div>
         <button class="btn sm ghost ${state.showBoxes ? 'on' : ''}" id="sb" title="Show what the detector sees">${icon('box')}<span>Detections</span></button></div>
-      <div class="stage"><img src="/cam/${c.id}/live.mjpg?fps=${state.settings.live.full_fps}&annotated=${state.showBoxes ? 1 : 0}&hd=${state.showBoxes ? 0 : 1}" alt=""></div>
+      <div class="stage"><div class="pic"><img alt=""><svg class="boxes" viewBox="0 0 1 1" preserveAspectRatio="none"></svg></div></div>
       ${cams.length > 1 ? `<div class="navarrow l ghost" id="sl">${icon('left')}</div><div class="navarrow r ghost" id="sr">${icon('right')}</div>` : ''}
-      <div class="foot"><a class="btn ghost" href="/cam/${c.id}/snapshot.jpg?hd=1" download="${esc(c.name)}.jpg">${icon('camera')}Snapshot</a>
+      <div class="foot"><a class="btn ghost" id="ssnap" download="${esc(c.name)}.jpg">${icon('camera')}Snapshot</a>
         <button class="btn ghost" id="spb">${icon('playback')}Playback</button>
         <button class="btn ghost" id="sev">${icon('events')}Events</button></div>`;
+    const img = $('.pic img', ov);
+    feed = livePic(img, `/cam/${c.id}/live.jpg?hd=1`);
+    $('#ssnap', ov).onclick = () => { $('#ssnap', ov).href = img.src; };
+    const boxes = async () => {
+      const svg = $('svg.boxes', ov); if (!svg) return;
+      if (!state.showBoxes) { svg.innerHTML = ''; return; }
+      try {
+        const d = await api(`/api/cameras/${c.id}/detections`);
+        svg.innerHTML = d.boxes.map(b => `<rect x="${b.box[0]}" y="${b.box[1]}" width="${b.box[2] - b.box[0]}" height="${b.box[3] - b.box[1]}" class="${b.in_zone ? 'in' : 'out'}"/>`).join('');
+      } catch (_) {}
+    };
+    boxes(); boxTimer = setInterval(boxes, 1000);
     $('#sx', ov).onclick = close;
     $('#sb', ov).onclick = () => { state.showBoxes = !state.showBoxes; localStorage.showBoxes = state.showBoxes ? '1' : '0'; draw(); };
     if ($('#sl', ov)) { $('#sl', ov).onclick = () => go(-1); $('#sr', ov).onclick = () => go(1); }
     $('#spb', ov).onclick = () => { close(); location.hash = `#/playback/${c.id}?t=${Math.floor(Date.now() / 1000 - 30)}`; };
     $('#sev', ov).onclick = () => { close(); state.evFilter.camera = c.id; location.hash = '#/events'; };
   };
-  const go = d => { $('img', ov) && ($('img', ov).src = ''); idx = (idx + d + cams.length) % cams.length; history.replaceState(null, '', `#/live/${cams[idx].id}`); draw(); };
+  const go = d => { idx = (idx + d + cams.length) % cams.length; history.replaceState(null, '', `#/live/${cams[idx].id}`); draw(); };
   const key = e => { if (e.key === 'Escape') close(); if (e.key === 'ArrowLeft') go(-1); if (e.key === 'ArrowRight') go(1); };
   let sx = null;
   ov.addEventListener('touchstart', e => sx = e.touches[0].clientX, {passive: true});
   ov.addEventListener('touchend', e => { if (sx !== null) { const dx = e.changedTouches[0].clientX - sx; if (Math.abs(dx) > 60) go(dx < 0 ? 1 : -1); } sx = null; });
-  function close() { const i = $('img', ov); if (i) i.src = ''; ov.remove(); document.removeEventListener('keydown', key); if (location.hash.startsWith('#/live/')) history.replaceState(null, '', '#/live'); }
+  function close() { if (!ov.isConnected) return; feed && feed.stop(); clearInterval(boxTimer); ov.remove(); state._tiles && state._tiles.start(); document.removeEventListener('keydown', key); if (location.hash.startsWith('#/live/')) history.replaceState(null, '', '#/live'); }
   document.addEventListener('keydown', key);
   onLeave(close);
   draw();
@@ -417,19 +470,23 @@ async function openViewer(id) {
     const i = items.findIndex(x => x.id === e.id);
     const n = items[i + d]; if (n) { close(); location.hash = `#/events/${enc(n.id)}`; }
   };
+  const onClip = ev => { if (ev.detail.type === 'event_clip' && ev.detail.event.id === e.id && m.isConnected && !e.clip) { e.clip = ev.detail.event.clip; draw(); } };
+  document.addEventListener('cw-event', onClip);
+  onLeave(() => document.removeEventListener('cw-event', onClip));
   if (!e.reviewed) { api('/api/events/' + enc(id), {method: 'POST', body: {reviewed: 1}}).then(() => { loadStatus(); const c = $(`.ev[data-id="${CSS.escape(id)}"]`); if (c) { c.classList.add('seen'); $('.new', c)?.remove(); } }); }
   const draw = () => {
     m.innerHTML = `<div class="viewer">
       <div class="vhead"><button class="btn icon" id="vp" title="Newer">${icon('left')}</button><div class="t"><b>${esc(camName(e.camera))}: ${esc(summary(e.labels))}</b>
         <span>${dayName(dayKey(e.start))}, ${fmtTimeS(e.start)}${e.end ? ' · ' + fmtDur(e.end - e.start) : ' · happening now'}</span></div>
         <button class="btn icon" id="vn" title="Older">${icon('right')}</button><button class="btn icon" id="vx">${icon('x')}</button></div>
-      <video src="/media/${e.clip}" poster="/media/${e.snapshot}" controls autoplay muted playsinline></video>
+      ${e.clip ? `<video src="/media/${e.clip}" poster="/media/${e.snapshot}" controls autoplay muted playsinline></video>`
+        : `<div class="noclip"><img src="/media/${e.snapshot}" alt=""><span class="pill">${e.end ? (state.settings.recording.enabled ? 'Preparing the clip…' : 'No clip: 24/7 recording is off') : 'Still happening. The clip is made when it ends.'}</span></div>`}
       <div class="acts">
         <button class="btn ${e.note === 'real' ? 'ok' : ''}" id="vreal">${icon('check')}Real</button>
         <button class="btn ${e.note === 'false' ? 'danger' : ''}" id="vfalse">${icon('x')}False alert</button>
         <div class="spacer"></div>
         <button class="btn" id="vtl">${icon('playback')}<span>Full recording</span></button>
-        <a class="btn" href="/media/${e.clip}?download=1">${icon('download')}</a>
+        ${e.clip ? `<a class="btn" href="/media/${e.clip}?download=1">${icon('download')}</a>` : ''}
         <button class="btn danger" id="vdel">${icon('trash')}</button></div></div>`;
     $('#vx', m).onclick = close;
     $('#vp', m).onclick = () => step(-1); $('#vn', m).onclick = () => step(1);
@@ -653,13 +710,11 @@ function renderSettings(el) {
     </div>
 
     <h2>Detection</h2><div class="sec">
-      <div class="item"><div class="txt"><b>Checks per second</b><span>How often each camera is checked for people and vehicles. More is faster to react but uses more CPU.</span></div>
-        ${segHtml('s-fps', [[1, '1'], [2, '2'], [4, '4']], s.detect.analyze_fps)}</div>
+      <div class="item"><div class="txt"><b>Checks per second</b><span>How often each camera is checked for people and vehicles. 1 is plenty for a driveway. Each check takes the newest keyframe from the DVR.</span></div>
+        ${segHtml('s-fps', [[0.5, '½'], [1, '1'], [2, '2']], s.detect.analyze_fps)}</div>
       <div class="item"><div class="txt"><b>Detector</b><span>Accurate spots small or distant people better and uses about 2.5× the CPU. Takes effect after a restart.</span></div>
-        ${segHtml('s-model', [['yolo11n.pt', 'Fast'], ['yolo11s.pt', 'Accurate']], s.detect.model)}</div>
-      <div class="item"><div class="txt"><b>Video used for detection</b><span>Efficient uses the DVR's smaller second stream for detection, the live grid and event clips. Full screen live view and 24/7 recording are always full quality. Full uses several times more CPU.</span></div>
-        ${segHtml('s-stream', [['sub', 'Efficient'], ['main', 'Full']], s.detect.stream)}</div>
-      <div class="item"><div class="txt"><b>Status</b><span>camwatch is using ${st.cpu ?? '…'}% CPU (100% is one core).</span><span>${st.cameras.map(c => `${esc(c.name)}: ${c.connected ? `${c.fps} fps, ${c.detect_ms} ms per check` : 'offline'}${c.rec_error ? ' · recording error' : ''}`).join('<br>')}</span></div></div>
+        ${segHtml('s-model', [['fast', 'Fast'], ['accurate', 'Accurate']], s.detect.model)}</div>
+      <div class="item"><div class="txt"><b>Status</b><span>camwatch is using ${st.cpu ?? '…'}% CPU (100% is one core).</span><span>${st.cameras.map(c => `${esc(c.name)}: ${c.connected ? `${c.fps} pictures/s from the DVR${c.keyframes_only ? ' (keyframes)' : ''}, ${c.detect_ms} ms per check` : 'offline'}${c.rec_error ? ' · recording error' : ''}`).join('<br>')}</span></div></div>
     </div>
 
     <h2>Account</h2><div class="sec">
@@ -684,7 +739,6 @@ function renderSettings(el) {
   $('#s-evkeep').onchange = e => saveSection('events_keep_days', {value: +e.target.value});
   $('#s-trans').onchange = e => saveSection('recording', {transcode: e.target.checked});
   segBind(el, 's-fps', v => saveSection('detect', {analyze_fps: +v}));
-  segBind(el, 's-stream', v => saveSection('detect', {stream: v}, 'Saved. Cameras are reconnecting.'));
   segBind(el, 's-model', v => saveSection('detect', {model: v}, 'Saved. Restart camwatch to switch detector.'));
   $('#pw-save').onclick = async () => {
     try { await api('/api/auth/change', {method: 'POST', body: {old: $('#pw-old').value, new: $('#pw-new').value}}); say('Password changed. Other devices need to log in again.'); $('#pw-old').value = $('#pw-new').value = ''; $('#pw-err').textContent = ''; }

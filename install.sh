@@ -20,11 +20,7 @@ python3 -c 'import venv' 2>/dev/null || { need apt-get && sudo apt-get install -
 echo "Setting up Python environment (a few minutes the first time)..."
 python3 -m venv .venv
 .venv/bin/pip install -q --upgrade pip
-if [ "$(uname -m)" = "x86_64" ]; then
-  .venv/bin/pip install -q torch torchvision --index-url https://download.pytorch.org/whl/cpu
-fi
 .venv/bin/pip install -q -r requirements.txt
-.venv/bin/python -c "from ultralytics import YOLO; YOLO('yolo11n.pt')" >/dev/null
 mkdir -p "$DATA"
 
 UNIT="$HOME/.config/systemd/user/camwatch.service"

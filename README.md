@@ -23,8 +23,8 @@ Your DVR keeps recording as before. camwatch reads the same video over the netwo
 ## Install (Linux)
 
 You need a computer that stays on, on the same network as the DVR. Any recent Ubuntu, Debian, Mint,
-Fedora or Raspberry Pi OS works. With 4 cameras, plan on about one CPU core, and about 10 to 20 GB of
-disk per camera per week for 24/7 recording.
+Fedora or Raspberry Pi OS works. camwatch is light: with 4 cameras it uses roughly a quarter of one CPU core and about 300 MB
+of memory. Plan on 10 to 20 GB of disk per camera per week for 24/7 recording.
 
 ```bash
 sudo apt install git            # if you don't have git yet (Fedora: sudo dnf install git)
@@ -106,12 +106,23 @@ caught, missed and false-alert counts.
 | Alerts for things that aren't there | Camera → Sensitivity *Low*, or tighten the zone |
 | Too many alerts for one visit | Alerts → *Wait between alerts* |
 | Playback shows an error | Recording → *Make recordings playable in any browser* |
-| Computer too busy | Detection → *Checks per second* 1, and keep *Video used for detection* on *Efficient* |
+| Computer too busy | Detection → *Checks per second* ½ |
+
+## How it stays light
+
+- **One ffmpeg process per camera, one connection to the DVR.** It copies the video straight to
+  the 24/7 recording (no re-encoding) and decodes only the keyframes, about one a second, for
+  detection. Python never sees the other frames.
+- **A small ONNX detector** (YOLO11n on ONNX Runtime, one thread). No PyTorch.
+- **Event clips are cut from the recording** with a stream copy, so they cost almost nothing.
+- **Live view runs only while someone is watching**, and stops 15 seconds after the last viewer
+  leaves or locks their phone.
 
 ## Files
 
 ```
 camwatch/            the app (Python backend + browser UI in camwatch/static)
+models/              detection models (ONNX)
 tools/detect_test.py test bench for recorded clips
 tools/probe_rtsp.py  command-line helper to find the DVR's stream address
 install.sh           first-time setup as a background service

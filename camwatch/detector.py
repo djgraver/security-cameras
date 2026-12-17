@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -34,49 +35,80 @@ def in_zone(det: Detection, poly: np.ndarray | None) -> bool:
     return any(cv2.pointPolygonTest(poly, (float(px), float(py)), False) >= 0 for px, py in pts)
 
 
+MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+MODEL_FILES = {"fast": "yolo11n.onnx", "accurate": "yolo11s.onnx"}
+
+
 class ObjectDetector:
-    """YOLO wrapper. One instance can be shared by all cameras (calls are serialized)."""
+    """YOLO11 person/vehicle detector running on ONNX Runtime (no PyTorch needed).
 
-    def __init__(self, model: str = "yolo11n.pt", imgsz: int = 640, threads: int = 2):
-        from ultralytics import YOLO  # imported lazily so tools can run motion-only
+    One instance is shared by all cameras; calls are serialized and use a single CPU thread,
+    which is the lightest way to run one small image at a time.
+    """
 
-        self.model = YOLO(model)
-        self.threads = max(1, int(threads))
-        self.names = self.model.names
-        self.imgsz = imgsz
+    def __init__(self, model: str = "fast", threads: int = 1):
+        import ast
         import threading
 
+        import onnxruntime as ort
+
+        if model.endswith(".pt"):
+            model = "accurate" if "11s" in model else "fast"
+        path = Path(model) if model.endswith(".onnx") else MODELS_DIR / MODEL_FILES.get(model, MODEL_FILES["fast"])
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = max(1, int(threads))
+        so.inter_op_num_threads = 1
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")  # don't busy-wait between calls
+        self.sess = ort.InferenceSession(str(path), so, providers=["CPUExecutionProvider"])
+        inp = self.sess.get_inputs()[0]
+        self.input_name = inp.name
+        self.in_h, self.in_w = int(inp.shape[2]), int(inp.shape[3])
+        meta = self.sess.get_modelmeta().custom_metadata_map
+        self.names = ast.literal_eval(meta["names"]) if "names" in meta else {}
         self._lock = threading.Lock()
 
-    def detect(
-        self,
-        frame: np.ndarray,
-        classes: list[str],
-        min_conf: float,
-        min_box_height: float = 0.0,
-        zone: list[list[float]] | None = None,
-    ) -> list[Detection]:
+    def _letterbox(self, frame: np.ndarray):
         h, w = frame.shape[:2]
-        with self._lock:
-            import torch
+        r = min(self.in_w / w, self.in_h / h)
+        nw, nh = int(round(w * r)), int(round(h * r))
+        img = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_AREA) if (nw, nh) != (w, h) else frame
+        px, py = (self.in_w - nw) // 2, (self.in_h - nh) // 2
+        canvas = np.full((self.in_h, self.in_w, 3), 114, np.uint8)
+        canvas[py:py + nh, px:px + nw] = img
+        blob = canvas[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
+        return np.ascontiguousarray(blob), r, px, py
 
-            # Ultralytics sets torch to (cores - 1) threads, up to 8, when it picks the device.
-            # For one small image at a time that mostly burns CPU, so keep it low.
-            if torch.get_num_threads() != self.threads:
-                torch.set_num_threads(self.threads)
-            res = self.model.predict(frame, imgsz=self.imgsz, conf=min(min_conf, 0.15), verbose=False)[0]
+    def detect(self, frame: np.ndarray, classes: list[str], min_conf: float, min_box_height: float = 0.0,
+               zone: list[list[float]] | None = None) -> list[Detection]:
+        h, w = frame.shape[:2]
+        blob, r, px, py = self._letterbox(frame)
+        with self._lock:
+            out = self.sess.run(None, {self.input_name: blob})[0][0]  # (84, N): 4 box + 80 class scores
+        scores = out[4:]
+        cls = scores.argmax(0)
+        conf = scores[cls, np.arange(scores.shape[1])]
+        keep = conf >= min_conf
+        if not keep.any():
+            return []
+        cls, conf, box = cls[keep], conf[keep], out[:4, keep].T
+        x1 = (box[:, 0] - box[:, 2] / 2 - px) / r
+        y1 = (box[:, 1] - box[:, 3] / 2 - py) / r
+        bw, bh = box[:, 2] / r, box[:, 3] / r
+        idx = cv2.dnn.NMSBoxesBatched([[float(a), float(b), float(c), float(d)] for a, b, c, d in zip(x1, y1, bw, bh)],
+                                      conf.tolist(), cls.tolist(), min_conf, 0.5)
         poly = zone_to_pixels(zone or [], w, h)
-        out: list[Detection] = []
-        for cls, conf, box in zip(res.boxes.cls.tolist(), res.boxes.conf.tolist(), res.boxes.xyxy.tolist()):
-            label = self.names[int(cls)]
-            if label not in classes or conf < min_conf:
+        dets: list[Detection] = []
+        for i in np.array(idx).flatten():
+            label = self.names.get(int(cls[i]), str(cls[i]))
+            if label not in classes or bh[i] / h < min_box_height:
                 continue
-            if (box[3] - box[1]) / h < min_box_height:
-                continue
-            d = Detection(label, float(conf), tuple(box))
+            bx = (max(0.0, float(x1[i])), max(0.0, float(y1[i])), min(w, float(x1[i] + bw[i])), min(h, float(y1[i] + bh[i])))
+            d = Detection(label, float(conf[i]), bx)
             d.in_zone = in_zone(d, poly)
-            out.append(d)
-        return out
+            dets.append(d)
+        return dets
 
 
 class MotionDetector:

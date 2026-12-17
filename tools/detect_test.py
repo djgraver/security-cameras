@@ -228,7 +228,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="+")
     ap.add_argument("--out", default="report")
-    ap.add_argument("--model", default="yolo11n.pt", help="yolo11n.pt (fast) / yolo11s.pt / yolo11m.pt (more accurate)")
+    ap.add_argument("--model", default="fast", help="fast (yolo11n) or accurate (yolo11s), or a path to a .onnx file")
     ap.add_argument("--min-conf", type=float, default=0.35)
     ap.add_argument("--min-box-height", type=float, default=0.04)
     ap.add_argument("--classes", default="person,car,truck,motorcycle,bicycle")

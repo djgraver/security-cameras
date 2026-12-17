@@ -1,74 +1,12 @@
-"""24/7 recording: one ffmpeg per camera copies the stream (no re-encoding) into
-time-stamped MP4 segments: <data>/rec/<cam_id>/<YYYY-MM-DD>/<YYYYmmdd-HHMMSS>.mp4"""
+"""24/7 recordings on disk: <data>/rec/<cam_id>/<YYYY-MM-DD>/<YYYYmmdd-HHMMSS>.mp4
+(written by each camera's pipeline, see pipeline.py)."""
 from __future__ import annotations
 
-import logging
 import os
 import shutil
-import subprocess
-import threading
 import time
 from pathlib import Path
 
-log = logging.getLogger("camwatch.rec")
-
-
-class ContinuousRecorder(threading.Thread):
-    def __init__(self, cam_id: str, url: str, root: Path, segment_s: int = 300, transcode: bool = False):
-        super().__init__(daemon=True, name=f"rec-{cam_id}")
-        self.cam_id, self.url, self.root = cam_id, url, root / "rec" / cam_id
-        self.segment_s, self.transcode = segment_s, transcode
-        self.proc: subprocess.Popen | None = None
-        self._stop = threading.Event()
-        self.running = False
-        self.last_error = ""
-
-    def _cmd(self) -> list[str]:
-        out = str(self.root / "%Y-%m-%d" / "%Y%m%d-%H%M%S.mp4")
-        codec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "25"] if self.transcode else ["-c:v", "copy"]
-        src = ["-rtsp_transport", "tcp"] if self.url.startswith("rtsp") else ["-re", "-stream_loop", "-1"]
-        return ["ffmpeg", "-loglevel", "error", "-nostdin", *src, "-i", self.url, "-map", "0:v:0", *codec, "-an",
-                "-f", "segment", "-segment_time", str(self.segment_s), "-segment_atclocktime", "1",
-                "-reset_timestamps", "1", "-strftime", "1",
-                "-segment_format", "mp4",
-                "-segment_format_options", "movflags=+frag_keyframe+empty_moov+default_base_moof",
-                out]
-
-    def run(self):
-        backoff = 2
-        while not self._stop.is_set():
-            # ffmpeg's strftime doesn't create directories: make today's and tomorrow's.
-            for d in (0, 86400):
-                (self.root / time.strftime("%Y-%m-%d", time.localtime(time.time() + d))).mkdir(parents=True, exist_ok=True)
-            t0 = time.time()
-            self.proc = subprocess.Popen(self._cmd(), stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
-            self.running = True
-            # ffmpeg won't create the next day's folder itself, so keep it ready ahead of midnight
-            n = 0
-            while self.proc.poll() is None and not self._stop.is_set():
-                if n % 30 == 0:
-                    (self.root / time.strftime("%Y-%m-%d", time.localtime(time.time() + 3600))).mkdir(parents=True, exist_ok=True)
-                n += 1
-                time.sleep(2)
-            self.running = False
-            if self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(10)
-                except subprocess.TimeoutExpired:
-                    self.proc.kill()
-            err = (self.proc.stderr.read() or b"").decode(errors="replace").strip() if self.proc.stderr else ""
-            if self._stop.is_set():
-                break
-            self.last_error = err[-300:]
-            log.warning("%s: recorder stopped (%s), restarting in %ss", self.cam_id, self.last_error or "no error", backoff)
-            time.sleep(backoff)
-            backoff = min(backoff * 2, 60) if time.time() - t0 < 60 else 2
-
-    def stop(self):
-        self._stop.set()
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
 
 
 def list_segments(root: Path, cam_id: str, day: str) -> list[dict]:
